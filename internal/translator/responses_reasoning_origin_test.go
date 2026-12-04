@@ -642,6 +642,9 @@ func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
 			if end < len(event) {
 				require.Empty(t, body)
 				require.Zero(t, cap(body), "start=%d", start)
+				// Nor is it searched again from its start: the search for its
+				// end has reached the last byte that is in.
+				require.Equal(t, len(azure.unmarked), azure.unmarkedScan.seen, "start=%d", start)
 			} else {
 				require.Equal(t, event, string(body))
 			}

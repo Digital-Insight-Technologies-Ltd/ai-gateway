@@ -362,19 +362,50 @@ func sseLine(b []byte, final bool) (n, ending int, ok bool) {
 	}
 }
 
-// sseEventEnd returns the index just past the first complete server-sent event
-// in buffer, including the blank line that ends it, or -1 when there is none
-// yet. final says that no more bytes will follow buffer.
-func sseEventEnd(buffer []byte, final bool) int {
-	pos := 0
+// sseEventScan finds the end of the first server-sent event in a buffer that
+// grows between calls, and remembers how far it has looked, so that an event
+// arriving in many chunks is searched once and not again from its start on
+// every chunk.
+type sseEventScan struct {
+	// line is where the line being read starts: every line before it is whole
+	// and not blank.
+	line int
+	// seen is how far the buffer has been searched for a line ending.
+	seen int
+}
+
+// end returns the index just past the first complete event in buffer,
+// including the blank line that ends it, or -1 when there is none yet. buffer
+// must be the one of the last call that returned -1 with more bytes appended,
+// or, after a call that returned an index, what follows that index. final says
+// that no more bytes will follow.
+func (s *sseEventScan) end(buffer []byte, final bool) int {
 	for {
-		n, ending, ok := sseLine(buffer[pos:], final)
-		if !ok {
+		i := bytes.IndexAny(buffer[s.seen:], "\r\n")
+		if i < 0 {
+			s.seen = len(buffer)
 			return -1
 		}
-		pos += n
-		if n == ending {
-			return pos
+		i += s.seen
+		ending := 1
+		switch {
+		case buffer[i] == '\n':
+		case i+1 < len(buffer):
+			if buffer[i+1] == '\n' {
+				ending = 2
+			}
+		case !final:
+			// A carriage return at the very end may be half of a pair: it is
+			// looked at again when more bytes are in.
+			s.seen = i
+			return -1
+		}
+		blank := i == s.line
+		s.line, s.seen = i+ending, i+ending
+		if blank {
+			end := s.line
+			*s = sseEventScan{}
+			return end
 		}
 	}
 }

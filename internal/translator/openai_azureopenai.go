@@ -82,8 +82,10 @@ func (o *openAIToAzureOpenAITranslatorV1ChatCompletion) RequestBody(raw []byte, 
 type openAIToAzureOpenAITranslatorV1Responses struct {
 	apiVersion string
 	openAIToOpenAITranslatorV1Responses
-	// unmarked holds the bytes of a streamed event that is not yet complete.
-	unmarked []byte
+	// unmarked holds the bytes of a streamed event that is not yet complete,
+	// and unmarkedScan how far they have been searched for its end.
+	unmarked     []byte
+	unmarkedScan sseEventScan
 }
 
 // RequestBody implements [OpenAIResponsesTranslator.RequestBody].
@@ -153,7 +155,7 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byt
 	out := []byte{}
 	consumed := 0
 	for {
-		end := sseEventEnd(o.unmarked[consumed:], endOfStream)
+		end := o.unmarkedScan.end(o.unmarked[consumed:], endOfStream)
 		if end < 0 {
 			break
 		}
@@ -165,7 +167,7 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byt
 		// all the same, since a client may read it: a reasoning item that can
 		// be read in it gets its mark, and the rest is passed on as it is.
 		rest := o.unmarked[consumed:]
-		o.unmarked = nil
+		o.unmarked, o.unmarkedScan = nil, sseEventScan{}
 		if len(rest) > 0 {
 			out = append(out, markAzureReasoningSSEEvent(rest, region)...)
 		}
