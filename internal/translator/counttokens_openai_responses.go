@@ -31,14 +31,23 @@ func NewResponsesInputTokensOpenAIToOpenAITranslator(prefix string, modelNameOve
 type responsesInputTokensToOpenAITranslator struct {
 	modelNameOverride internalapi.ModelNameOverride
 	path              string
+	// azureUpstream is true when the upstream is Azure OpenAI.
+	azureUpstream bool
+	azureReasoningUpstream
 }
 
 // RequestBody implements [OpenAIResponsesInputTokensTranslator.RequestBody].
 func (t *responsesInputTokensToOpenAITranslator) RequestBody(original []byte, _ *openai.ResponseRequest, forceBodyMutation bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
+	// Keep only the encrypted reasoning this upstream can decrypt: see
+	// azureReasoningOriginPrefix.
+	source := original
+	if rewritten, changed := rewriteResponsesReasoningInput(original, t.azureUpstream, t.region()); changed {
+		source, newBody = rewritten, rewritten
+	}
 	if t.modelNameOverride != "" {
-		newBody, err = sjson.SetBytesOptions(original, "model", t.modelNameOverride, sjsonOptions)
+		newBody, err = sjson.SetBytesOptions(source, "model", t.modelNameOverride, sjsonOptions)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to set model name: %w", err)
 		}

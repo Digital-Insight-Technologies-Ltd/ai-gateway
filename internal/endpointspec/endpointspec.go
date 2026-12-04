@@ -1288,6 +1288,14 @@ func (ResponsesInputTokensEndpointSpec) GetTranslator(
 	}
 }
 
+// MarksReasoningOrigin reports that requests to /v1/responses have their
+// encrypted reasoning filtered by the provider and region that produced it.
+func (ResponsesEndpointSpec) MarksReasoningOrigin() {}
+
+// MarksReasoningOrigin reports that requests to /v1/responses/input_tokens have
+// their encrypted reasoning filtered by the provider and region that produced it.
+func (ResponsesInputTokensEndpointSpec) MarksReasoningOrigin() {}
+
 // ParseMultipartBody implements [Spec.ParseMultipartBody].
 func (ResponsesInputTokensEndpointSpec) ParseMultipartBody([]byte, string, bool) (internalapi.OriginalModel, *openai.ResponseRequest, bool, []byte, error) {
 	return "", nil, false, nil, errMultipartNotSupported

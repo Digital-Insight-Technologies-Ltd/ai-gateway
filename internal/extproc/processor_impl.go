@@ -295,6 +295,15 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		Header:       &corev3.HeaderValue{Key: internalapi.ModelNameHeaderKeyDefault, RawValue: []byte(originalModel)},
 	})
+	// Owned by the gateway like the model header, and set before the route is
+	// chosen, so a route can require a gateway that marks reasoning by origin.
+	if _, ok := any(r.eh).(interface{ MarksReasoningOrigin() }); ok {
+		r.requestHeaders[internalapi.ReasoningOriginHeaderKey] = internalapi.ReasoningOriginHeaderValue
+		additionalHeaders = append(additionalHeaders, &corev3.HeaderValueOption{
+			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+			Header:       &corev3.HeaderValue{Key: internalapi.ReasoningOriginHeaderKey, RawValue: []byte(internalapi.ReasoningOriginHeaderValue)},
+		})
+	}
 	originalPath := r.requestHeaders[":path"]
 	// These original-path headers are owned by extproc, so set them unconditionally.
 	// A client-supplied or pre-existing value must not shadow the gateway's own value,
@@ -777,6 +786,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 			return nil
 		}
 		return fmt.Errorf("failed to create translator for backend %s: %w", backend.Backend.Name, err)
+	}
+	// A translator that remembers things about its upstream between requests,
+	// such as the Azure region its encrypted reasoning belongs to, is told which
+	// upstream this is. The AIServiceBackend identity is the same on every route.
+	if named, ok := any(u.translator).(interface{ SetUpstreamName(string) }); ok {
+		named.SetUpstreamName(u.aiServiceBackendName)
 	}
 	if setter, ok := u.translator.(translator.ContentTypeSetter); ok {
 		setter.SetContentType(rp.requestHeaders["content-type"])

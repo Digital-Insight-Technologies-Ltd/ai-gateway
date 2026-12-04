@@ -57,6 +57,10 @@ type openAIToOpenAITranslatorV1Responses struct {
 	requestModel internalapi.RequestModel
 	// buffered stores incomplete SSE bytes across ResponseBody calls.
 	buffered []byte
+	// azureUpstream is true when the upstream is Azure OpenAI. It decides which
+	// encrypted reasoning items the request keeps: see azureReasoningOriginPrefix.
+	azureUpstream bool
+	azureReasoningUpstream
 }
 
 // RequestBody implements [OpenAIResponsesTranslator.RequestBody].
@@ -65,9 +69,16 @@ func (o *openAIToOpenAITranslatorV1Responses) RequestBody(original []byte, req *
 ) {
 	// Store the request model to use as fallback for response model
 	o.requestModel = req.Model
+	// Keep only the encrypted reasoning this upstream can decrypt. This runs on
+	// every attempt against the original body, so a retry on a fallback backend
+	// of another provider is rewritten for that provider.
+	source := original
+	if rewritten, changed := rewriteResponsesReasoningInput(original, o.azureUpstream, o.region()); changed {
+		source, newBody = rewritten, rewritten
+	}
 	if o.modelNameOverride != "" {
 		// If modelNameOverride is set, we override the model to be used for the request.
-		newBody, err = sjson.SetBytesOptions(original, "model", o.modelNameOverride, sjsonOptions)
+		newBody, err = sjson.SetBytesOptions(source, "model", o.modelNameOverride, sjsonOptions)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to set model: %w", err)
 		}

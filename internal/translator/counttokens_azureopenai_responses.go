@@ -17,6 +17,7 @@ func NewResponsesInputTokensOpenAIToAzureOpenAITranslator(apiVersion string, mod
 		apiVersion: apiVersion,
 		responsesInputTokensToOpenAITranslator: responsesInputTokensToOpenAITranslator{
 			modelNameOverride: modelNameOverride,
+			azureUpstream:     true,
 		},
 	}
 }

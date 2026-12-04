@@ -6,12 +6,16 @@
 package translator
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 // NewChatCompletionOpenAIToAzureOpenAITranslator implements [Factory] for OpenAI to Azure OpenAI translations.
@@ -34,6 +38,7 @@ func NewResponsesOpenAIToAzureOpenAITranslator(apiVersion string, modelNameOverr
 		apiVersion: apiVersion,
 		openAIToOpenAITranslatorV1Responses: openAIToOpenAITranslatorV1Responses{
 			modelNameOverride: modelNameOverride,
+			azureUpstream:     true,
 		},
 	}
 }
@@ -77,6 +82,8 @@ func (o *openAIToAzureOpenAITranslatorV1ChatCompletion) RequestBody(raw []byte, 
 type openAIToAzureOpenAITranslatorV1Responses struct {
 	apiVersion string
 	openAIToOpenAITranslatorV1Responses
+	// unmarked holds the bytes of a streamed event that is not yet complete.
+	unmarked []byte
 }
 
 // RequestBody implements [OpenAIResponsesTranslator.RequestBody].
@@ -94,6 +101,68 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) RequestBody(raw []byte, req *
 	}
 	newHeaders[0] = internalapi.Header{pathHeaderName, appendAzureOpenAIAPIVersion(path, o.apiVersion)}
 	return
+}
+
+// ResponseHeaders implements [OpenAIResponsesTranslator.ResponseHeaders]. Every
+// response, an error included, says which region this upstream is in.
+func (o *openAIToAzureOpenAITranslatorV1Responses) ResponseHeaders(respHeaders map[string]string) ([]internalapi.Header, error) {
+	o.learnRegion(respHeaders)
+	return o.openAIToOpenAITranslatorV1Responses.ResponseHeaders(respHeaders)
+}
+
+// ResponseBody implements [OpenAIResponsesTranslator.ResponseBody]. It marks the
+// encrypted reasoning Azure OpenAI returns so that later requests carrying it
+// can be matched to the provider that is able to decrypt it: see
+// azureReasoningOriginPrefix.
+func (o *openAIToAzureOpenAITranslatorV1Responses) ResponseBody(respHeaders map[string]string, body io.Reader, endOfStream bool, span tracingapi.ResponsesSpan) (
+	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
+) {
+	raw, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, tokenUsage, "", fmt.Errorf("failed to read body: %w", err)
+	}
+	newHeaders, _, tokenUsage, responseModel, err = o.openAIToOpenAITranslatorV1Responses.ResponseBody(respHeaders, bytes.NewReader(raw), endOfStream, span)
+	if err != nil {
+		return nil, nil, tokenUsage, responseModel, err
+	}
+	// The mark names the region this response reports, not the one remembered
+	// for the upstream: the response is the authority on where it was encrypted.
+	region := azureRegionFromHeaders(respHeaders)
+	if o.stream {
+		// Always replace the chunk: an event may be split across chunks, and a
+		// partial event must not reach the client before it has been marked.
+		return newHeaders, o.markStreamedChunk(raw, endOfStream, region), tokenUsage, responseModel, nil
+	}
+	if marked, changed := markAzureReasoningItems(raw, responsesOutputField, region); changed {
+		newBody = marked
+		newHeaders = append(newHeaders, internalapi.Header{contentLengthHeaderName, strconv.Itoa(len(newBody))})
+	}
+	return
+}
+
+// markStreamedChunk returns the complete events available after chunk, with
+// their reasoning items marked, and keeps an unfinished trailing event for the
+// next call. The result is never nil, so that it replaces the upstream chunk.
+func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byte, endOfStream bool, region string) []byte {
+	o.unmarked = append(o.unmarked, chunk...)
+	out := make([]byte, 0, len(o.unmarked))
+	consumed := 0
+	for {
+		end := sseEventEnd(o.unmarked[consumed:])
+		if end < 0 {
+			break
+		}
+		out = append(out, markAzureReasoningSSEEvent(o.unmarked[consumed:consumed+end], region)...)
+		consumed += end
+	}
+	if endOfStream {
+		// Whatever is left is not a complete event; pass it on unchanged.
+		out = append(out, o.unmarked[consumed:]...)
+		o.unmarked = nil
+		return out
+	}
+	o.unmarked = append(o.unmarked[:0], o.unmarked[consumed:]...)
+	return out
 }
 
 func appendAzureOpenAIAPIVersion(path, apiVersion string) string {

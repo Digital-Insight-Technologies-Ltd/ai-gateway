@@ -403,6 +403,17 @@ func ParseEndpointPrefixes(s string) (EndpointPrefixes, error) {
 // ModelNameHeaderKeyDefault is the default header key for the model name.
 const ModelNameHeaderKeyDefault = aigv1b1.AIModelHeaderKey
 
+// ReasoningOriginHeaderKey is a request header the gateway sets, before the
+// route is chosen, on requests to the endpoints where it marks encrypted
+// reasoning with the provider and region that produced it and filters it by
+// them on the way in (see the translator package). A route that sends such
+// requests to more than one provider or Azure region can require the header,
+// so that a gateway build without the marking never takes that route.
+const (
+	ReasoningOriginHeaderKey   = "x-ai-eg-reasoning-origin"
+	ReasoningOriginHeaderValue = "1"
+)
+
 // ModelNameHeaderKey is the configurable header key whose value is set by the gateway
 // based on the model extracted from the request body.
 //

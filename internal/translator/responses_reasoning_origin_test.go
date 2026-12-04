@@ -1,0 +1,485 @@
+// Copyright Envoy AI Gateway Authors
+// SPDX-License-Identifier: Apache-2.0
+// The full text of the Apache license is available in the LICENSE file at
+// the root of the repo.
+
+package translator
+
+import (
+	"bytes"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+)
+
+const (
+	// What each provider returns: opaque, and not distinguishable from each other.
+	azureBlob  = "gAAAAABrEgTM-azure"
+	openAIBlob = "gAAAAABrEgTP-openai"
+	eastBlob   = azureReasoningOriginPrefix + "eastus:" + azureBlob
+	westBlob   = azureReasoningOriginPrefix + "westus:" + azureBlob
+	// Marked by a response that named no region.
+	nowhereBlob = azureReasoningOriginPrefix + ":" + azureBlob
+)
+
+var (
+	eastHeaders = map[string]string{":status": "200", azureRegionHeader: "East US"}
+	westHeaders = map[string]string{":status": "200", azureRegionHeader: "West US"}
+)
+
+func reasoningItem(id, encrypted string) string {
+	return `{"type":"reasoning","id":"` + id + `","summary":[],"encrypted_content":"` + encrypted + `"}`
+}
+
+const (
+	userItem     = `{"type":"message","role":"user","content":"What is 17*23?"}`
+	callItem     = `{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\"a\":17}"}`
+	callOutput   = `{"type":"function_call_output","call_id":"call_1","output":"391"}`
+	plainReason  = `{"type":"reasoning","id":"rs_plain","summary":[{"type":"summary_text","text":"thought"}]}`
+	storedReason = `{"type":"item_reference","id":"rs_stored"}`
+)
+
+// requestBody has a tool whose schema uses the names "input" and
+// "encrypted_content", which must not be mistaken for the request's own.
+func requestBody(items ...string) []byte {
+	return []byte(`{"model":"gpt-6-luna","store":false,"include":["reasoning.encrypted_content"],"input":[` +
+		strings.Join(items, ",") + `],"tools":[{"type":"function","name":"calc","parameters":{"type":"object","properties":{"input":{"type":"string"},"encrypted_content":{"type":"string"}}}}]}`)
+}
+
+func TestAzureRegionFromHeaders(t *testing.T) {
+	for header, want := range map[string]string{
+		"East US":        "eastus",
+		"West US":        "westus",
+		"Sweden Central": "swedencentral",
+		"eastus2":        "eastus2",
+		"":               "",
+		"East:US":        "", // would break the mark's framing.
+		"East-US":        "",
+		"Ünited":         "",
+	} {
+		require.Equal(t, want, azureRegionFromHeaders(map[string]string{azureRegionHeader: header}), header)
+	}
+	require.Empty(t, azureRegionFromHeaders(nil))
+}
+
+func TestCutAzureReasoningMark(t *testing.T) {
+	for _, tc := range []struct {
+		in, region, blob string
+		marked           bool
+	}{
+		{in: openAIBlob, blob: openAIBlob},
+		{in: eastBlob, region: "eastus", blob: azureBlob, marked: true},
+		{in: nowhereBlob, blob: azureBlob, marked: true},
+		{in: azureReasoningOriginPrefix + "eastus:a:b", region: "eastus", blob: "a:b", marked: true},
+		{in: azureReasoningOriginPrefix + "noseparator", region: "noseparator", marked: true},
+	} {
+		region, blob, marked := cutAzureReasoningMark(tc.in)
+		require.Equal(t, tc.region, region, tc.in)
+		require.Equal(t, tc.blob, blob, tc.in)
+		require.Equal(t, tc.marked, marked, tc.in)
+	}
+}
+
+func TestRewriteResponsesReasoningInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		body   []byte
+		azure  bool
+		region string
+		want   []byte // nil means unchanged.
+	}{
+		{
+			name:  "azure upstream unmarks reasoning from its own region",
+			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, reasoningItem("rs_a", azureBlob), callItem, callOutput),
+		},
+		{
+			name:  "azure upstream drops another region's reasoning",
+			body:  requestBody(userItem, reasoningItem("rs_a", westBlob), callItem, callOutput),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, callItem, callOutput),
+		},
+		{
+			name:  "azure upstream drops reasoning it did not produce",
+			body:  requestBody(userItem, reasoningItem("rs_o", openAIBlob), callItem, callOutput),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, callItem, callOutput),
+		},
+		{
+			name:  "azure upstream of unknown region drops everything encrypted",
+			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), reasoningItem("rs_o", openAIBlob), reasoningItem("rs_n", nowhereBlob), callItem),
+			azure: true,
+			want:  requestBody(userItem, callItem),
+		},
+		{
+			name:  "reasoning marked without a region never matches",
+			body:  requestBody(userItem, reasoningItem("rs_n", nowhereBlob), callItem),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, callItem),
+		},
+		{
+			name: "azure upstream with a conversation that moved between providers and regions",
+			body: requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput,
+				reasoningItem("rs_o", openAIBlob), callItem, callOutput, reasoningItem("rs_w", westBlob), reasoningItem("rs_a2", eastBlob)),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, reasoningItem("rs_a", azureBlob), callItem, callOutput,
+				callItem, callOutput, reasoningItem("rs_a2", azureBlob)),
+		},
+		{
+			name: "other upstream drops azure reasoning and keeps its own",
+			body: requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput,
+				reasoningItem("rs_o", openAIBlob), callItem, callOutput, reasoningItem("rs_n", nowhereBlob)),
+			want: requestBody(userItem, callItem, callOutput, reasoningItem("rs_o", openAIBlob), callItem, callOutput),
+		},
+		{
+			name:   "other upstream ignores the region argument",
+			body:   requestBody(userItem, reasoningItem("rs_a", eastBlob)),
+			region: "eastus",
+			want:   requestBody(userItem),
+		},
+		{
+			name: "other upstream drops a leading and a trailing azure item",
+			body: requestBody(reasoningItem("rs_a", eastBlob), userItem, reasoningItem("rs_a2", westBlob)),
+			want: requestBody(userItem),
+		},
+		{
+			name: "every item dropped leaves an empty input",
+			body: requestBody(reasoningItem("rs_a", eastBlob)),
+			want: requestBody(),
+		},
+		{
+			name: "other upstream leaves its own reasoning untouched",
+			body: requestBody(userItem, reasoningItem("rs_o", openAIBlob), callItem, callOutput),
+		},
+		{
+			name:  "reasoning without encrypted content is never touched (azure)",
+			body:  requestBody(userItem, plainReason, storedReason, callItem),
+			azure: true, region: "eastus",
+		},
+		{
+			name:  "reasoning without encrypted content is never touched (azure, unknown region)",
+			body:  requestBody(userItem, plainReason, storedReason, callItem),
+			azure: true,
+		},
+		{
+			name: "reasoning without encrypted content is never touched (other)",
+			body: requestBody(userItem, plainReason, storedReason, callItem),
+		},
+		{
+			name:  "empty encrypted content is not treated as foreign",
+			body:  requestBody(userItem, reasoningItem("rs_e", "")),
+			azure: true,
+		},
+		{
+			name:  "an encrypted_content field on another item type is ignored",
+			body:  requestBody(`{"type":"message","role":"user","content":"x","encrypted_content":"` + eastBlob + `"}`),
+			azure: true,
+		},
+		{
+			name:  "string input",
+			body:  []byte(`{"model":"m","input":"say \"encrypted_content\""}`),
+			azure: true,
+		},
+		{
+			name: "no input",
+			body: []byte(`{"model":"m","note":"encrypted_content"}`),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := bytes.Clone(tc.body)
+			got, changed := rewriteResponsesReasoningInput(tc.body, tc.azure, tc.region)
+			require.Equal(t, original, tc.body, "the original body must not be modified")
+			if tc.want == nil {
+				require.False(t, changed)
+				require.Equal(t, original, got)
+				return
+			}
+			require.True(t, changed)
+			// Byte equality, not JSON equality: nothing but the reasoning items may
+			// move, or the provider's prompt cache stops matching.
+			require.Equal(t, string(tc.want), string(got))
+		})
+	}
+}
+
+func encryptedContents(doc []byte, path string) []string {
+	out := []string{}
+	gjson.GetBytes(doc, path).ForEach(func(_, item gjson.Result) bool {
+		if enc := item.Get("encrypted_content"); enc.Exists() {
+			out = append(out, enc.Str)
+		}
+		return true
+	})
+	return out
+}
+
+// azureTranslator returns a Responses translator for the named Azure upstream.
+func azureTranslator(t *testing.T, name string) *openAIToAzureOpenAITranslatorV1Responses {
+	t.Helper()
+	tr := NewResponsesOpenAIToAzureOpenAITranslator("2025-04-01-preview", "").(*openAIToAzureOpenAITranslatorV1Responses)
+	tr.SetUpstreamName(name)
+	return tr
+}
+
+// upstreamName returns a name no other test has taught a region to.
+func upstreamName(t *testing.T) string {
+	t.Helper()
+	name := "ns/" + t.Name()
+	t.Cleanup(func() { azureUpstreamRegions.Delete(name) })
+	return name
+}
+
+// A request is translated once per attempt from the same original body. The
+// first attempt may go to Azure and the retry to OpenAI, so each must rewrite
+// it for itself, and neither may see what the other did.
+func TestResponsesReasoning_RequestBodyPerUpstream(t *testing.T) {
+	body := requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput,
+		reasoningItem("rs_o", openAIBlob), callItem, callOutput, reasoningItem("rs_w", westBlob))
+	original := bytes.Clone(body)
+	req := &openai.ResponseRequest{Model: "gpt-6-luna"}
+	east, west := upstreamName(t)+"/east", upstreamName(t)+"/west"
+	t.Cleanup(func() { azureUpstreamRegions.Delete(east); azureUpstreamRegions.Delete(west) })
+
+	t.Run("an azure upstream that has not answered yet gets no reasoning", func(t *testing.T) {
+		_, got, err := azureTranslator(t, east).RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Empty(t, encryptedContents(got, "input"))
+		require.Equal(t, string(requestBody(userItem, callItem, callOutput, callItem, callOutput)), string(got))
+	})
+
+	// Any response teaches the region, a rate-limit error as much as a success.
+	_, err := azureTranslator(t, east).ResponseHeaders(map[string]string{":status": "429", azureRegionHeader: "East US"})
+	require.NoError(t, err)
+	_, err = azureTranslator(t, west).ResponseHeaders(westHeaders)
+	require.NoError(t, err)
+
+	t.Run("azure keeps its own region only", func(t *testing.T) {
+		tr := NewResponsesOpenAIToAzureOpenAITranslator("2025-04-01-preview", "gpt-6-luna-dz").(*openAIToAzureOpenAITranslatorV1Responses)
+		tr.SetUpstreamName(east)
+		headers, got, err := tr.RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, "/openai/responses?api-version=2025-04-01-preview", headers[0].Value())
+		require.Equal(t, contentLengthHeaderName, headers[1].Key())
+		require.Equal(t, strconv.Itoa(len(got)), headers[1].Value())
+		require.Equal(t, "gpt-6-luna-dz", gjson.GetBytes(got, "model").Str)
+		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
+		require.Equal(t, "rs_a", gjson.GetBytes(got, "input.1.id").Str)
+
+		_, got, err = azureTranslator(t, west).RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
+		require.Equal(t, "rs_w", gjson.GetBytes(got, "input.5.id").Str)
+	})
+
+	t.Run("the retry on an openai fallback drops every azure item", func(t *testing.T) {
+		headers, got, err := NewResponsesOpenAIToOpenAITranslator("v1", "").RequestBody(body, req, true)
+		require.NoError(t, err)
+		require.Equal(t, "/v1/responses", headers[0].Value())
+		require.Equal(t, strconv.Itoa(len(got)), headers[1].Value())
+		require.Equal(t, []string{openAIBlob}, encryptedContents(got, "input"))
+	})
+
+	t.Run("an unnamed azure upstream never learns a region", func(t *testing.T) {
+		tr := azureTranslator(t, "")
+		_, err := tr.ResponseHeaders(eastHeaders)
+		require.NoError(t, err)
+		_, got, err := tr.RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Empty(t, encryptedContents(got, "input"))
+		_, stored := azureUpstreamRegions.Load("")
+		require.False(t, stored)
+	})
+
+	t.Run("a response without the region header does not forget the region", func(t *testing.T) {
+		_, err := azureTranslator(t, east).ResponseHeaders(map[string]string{":status": "502"})
+		require.NoError(t, err)
+		_, got, err := azureTranslator(t, east).RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
+	})
+
+	t.Run("nothing to rewrite leaves the body alone", func(t *testing.T) {
+		plain := requestBody(userItem, reasoningItem("rs_o", openAIBlob))
+		_, got, err := NewResponsesOpenAIToOpenAITranslator("v1", "").RequestBody(plain, req, false)
+		require.NoError(t, err)
+		require.Nil(t, got)
+	})
+
+	t.Run("input_tokens", func(t *testing.T) {
+		tr := NewResponsesInputTokensOpenAIToAzureOpenAITranslator("v", "").(*openAIToAzureOpenAITranslatorV1ResponsesInputTokens)
+		tr.SetUpstreamName(east)
+		_, got, err := tr.RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
+		_, got, err = NewResponsesInputTokensOpenAIToOpenAITranslator("v1", "dep").RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{openAIBlob}, encryptedContents(got, "input"))
+		require.Equal(t, "dep", gjson.GetBytes(got, "model").Str)
+	})
+
+	require.Equal(t, original, body, "the original body must not be modified by any attempt")
+}
+
+const azureResponse = `{"id":"resp_1","object":"response","status":"completed","model":"gpt-6-luna","output":[` +
+	`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"` + azureBlob + `"},` +
+	`{"type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"` + azureBlob + `2"},` +
+	`{"type":"function_call","id":"fc_1","call_id":"call_1","name":"calc","arguments":"{}"}],` +
+	`"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":2},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":15}}`
+
+func TestResponsesReasoning_AzureResponseIsMarked(t *testing.T) {
+	name := upstreamName(t)
+	req := &openai.ResponseRequest{Model: "gpt-6-luna"}
+	azure := azureTranslator(t, name)
+	_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+	require.NoError(t, err)
+	_, err = azure.ResponseHeaders(eastHeaders)
+	require.NoError(t, err)
+
+	headers, body, usage, model, err := azure.ResponseBody(eastHeaders, strings.NewReader(azureResponse), true, nil)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-6-luna", model)
+	in, ok := usage.InputTokens()
+	require.True(t, ok)
+	require.Equal(t, uint32(10), in)
+	require.Len(t, headers, 1)
+	require.Equal(t, contentLengthHeaderName, headers[0].Key())
+	require.Equal(t, strconv.Itoa(len(body)), headers[0].Value())
+	require.Equal(t, []string{eastBlob, eastBlob + "2"}, encryptedContents(body, "output"))
+	// Apart from the two marks the body is byte for byte what Azure sent.
+	require.Equal(t, azureResponse, strings.ReplaceAll(string(body), azureReasoningOriginPrefix+"eastus:", ""))
+
+	// The client replays the output items as input, as it received them.
+	replay := requestBody(userItem, gjson.GetBytes(body, "output.0").Raw, gjson.GetBytes(body, "output.1").Raw, callItem, callOutput)
+
+	t.Run("round trip to the same region restores what azure sent", func(t *testing.T) {
+		_, got, err := azureTranslator(t, name).RequestBody(replay, req, false)
+		require.NoError(t, err)
+		require.Equal(t, gjson.Get(azureResponse, "output.0").Raw, gjson.GetBytes(got, "input.1").Raw)
+		require.Equal(t, gjson.Get(azureResponse, "output.1").Raw, gjson.GetBytes(got, "input.2").Raw)
+	})
+
+	t.Run("round trip to another region drops it", func(t *testing.T) {
+		west := azureTranslator(t, name+"/west")
+		t.Cleanup(func() { azureUpstreamRegions.Delete(name + "/west") })
+		_, err := west.ResponseHeaders(westHeaders)
+		require.NoError(t, err)
+		_, got, err := west.RequestBody(replay, req, false)
+		require.NoError(t, err)
+		require.Equal(t, string(requestBody(userItem, callItem, callOutput)), string(got))
+	})
+
+	t.Run("round trip to openai drops it", func(t *testing.T) {
+		_, got, err := NewResponsesOpenAIToOpenAITranslator("v1", "").RequestBody(replay, req, false)
+		require.NoError(t, err)
+		require.Equal(t, string(requestBody(userItem, callItem, callOutput)), string(got))
+	})
+
+	t.Run("the mark follows the response's own header, not the remembered region", func(t *testing.T) {
+		tr := azureTranslator(t, name) // remembered as eastus.
+		_, _, err := tr.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		_, body, _, _, err := tr.ResponseBody(westHeaders, strings.NewReader(azureResponse), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{westBlob, westBlob + "2"}, encryptedContents(body, "output"))
+	})
+
+	t.Run("a response that names no region is marked as decryptable nowhere", func(t *testing.T) {
+		tr := azureTranslator(t, name)
+		_, _, err := tr.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		_, body, _, _, err := tr.ResponseBody(map[string]string{":status": "200"}, strings.NewReader(azureResponse), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{nowhereBlob, nowhereBlob + "2"}, encryptedContents(body, "output"))
+		for _, upstream := range []OpenAIResponsesTranslator{azureTranslator(t, name), NewResponsesOpenAIToOpenAITranslator("v1", "")} {
+			_, got, err := upstream.RequestBody(requestBody(userItem, gjson.GetBytes(body, "output.0").Raw), req, false)
+			require.NoError(t, err)
+			require.Equal(t, string(requestBody(userItem)), string(got))
+		}
+	})
+
+	t.Run("a response without encrypted reasoning is passed through", func(t *testing.T) {
+		tr := azureTranslator(t, name)
+		_, _, err := tr.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		headers, body, _, _, err := tr.ResponseBody(eastHeaders, strings.NewReader(`{"model":"m","output":[{"type":"message","content":[]}]}`), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, body)
+		require.Empty(t, headers)
+	})
+
+	t.Run("openai responses are not marked", func(t *testing.T) {
+		other := NewResponsesOpenAIToOpenAITranslator("v1", "")
+		_, _, err := other.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		headers, body, _, _, err := other.ResponseBody(eastHeaders, strings.NewReader(azureResponse), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, body)
+		require.Empty(t, headers)
+	})
+}
+
+func azureStream(eol string) string {
+	item := `{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"` + azureBlob + `"}`
+	events := []string{
+		`event: response.created` + eol + `data: {"type":"response.created","response":{"id":"resp_1","model":"gpt-6-luna","output":[]}}`,
+		`event: response.output_item.added` + eol + `data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":""}}`,
+		`event: response.output_item.done` + eol + `data:{"type":"response.output_item.done","output_index":0,"item":` + item + `}`,
+		`event: response.output_text.delta` + eol + `data: {"type":"response.output_text.delta","delta":"the \"encrypted_content\" is opaque"}`,
+		`event: response.completed` + eol + `data: {"type":"response.completed","response":{"id":"resp_1","model":"gpt-6-luna","output":[` + item + `,{"type":"message","content":[]}],"usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":2},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":15}}}`,
+		`data: [DONE]`,
+	}
+	return strings.Join(events, eol+eol) + eol + eol
+}
+
+func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
+	req := &openai.ResponseRequest{Model: "gpt-6-luna", Stream: true}
+	for _, eol := range []string{"\n", "\r\n"} {
+		stream := azureStream(eol)
+		// The canonical "data: " form is what the gateway writes for a line it changed.
+		want := strings.ReplaceAll(strings.ReplaceAll(stream, `data:{"type":"response.output_item.done"`, `data: {"type":"response.output_item.done"`),
+			`"encrypted_content":"`+azureBlob, `"encrypted_content":"`+eastBlob)
+		require.Equal(t, 2, strings.Count(want, eastBlob))
+
+		// Every chunk size, so that an event, a line and the blob itself are each split.
+		for size := 1; size <= len(stream); size++ {
+			azure := azureTranslator(t, "")
+			_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+			require.NoError(t, err)
+
+			var got []byte
+			var inputTokens uint32
+			for start := 0; start < len(stream); start += size {
+				end := min(start+size, len(stream))
+				_, body, usage, model, err := azure.ResponseBody(eastHeaders, strings.NewReader(stream[start:end]), end == len(stream), nil)
+				require.NoError(t, err)
+				require.NotNil(t, body, "every chunk must be replaced, or a partial event leaks unmarked")
+				require.Equal(t, "gpt-6-luna", model)
+				if in, ok := usage.InputTokens(); ok {
+					inputTokens = in
+				}
+				got = append(got, body...)
+				// Nothing is released mid-event: the output so far ends on an event boundary.
+				if end < len(stream) && len(got) > 0 {
+					require.True(t, bytes.HasSuffix(got, []byte(eol+eol)), "size=%d", size)
+				}
+			}
+			require.Equal(t, want, string(got), "eol=%q size=%d", eol, size)
+			require.Equal(t, uint32(10), inputTokens, "size=%d", size)
+		}
+	}
+
+	t.Run("a truncated stream is passed on, not swallowed", func(t *testing.T) {
+		azure := azureTranslator(t, "")
+		_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader("data: {\"type\":\"response.created\"}\n\ndata: {\"trunc"), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "data: {\"type\":\"response.created\"}\n\ndata: {\"trunc", string(body))
+	})
+}
