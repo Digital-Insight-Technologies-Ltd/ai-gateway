@@ -264,30 +264,69 @@ func markAzureReasoningItems(doc []byte, path, region string) ([]byte, bool) {
 }
 
 // markAzureReasoningSSEEvent marks the reasoning items one server-sent event
-// carries. event is a complete event including its terminating blank line.
-// Line endings and every other byte are preserved.
+// carries. event is a complete event including its terminating blank line, or
+// what is left of the stream when it ends without one. Line endings and every
+// byte outside the data lines are preserved.
+//
+// The payload of an event is its data lines joined by a line feed, so an event
+// whose JSON is spread over several data lines is marked as one document and
+// written back on the lines it came from.
 func markAzureReasoningSSEEvent(event []byte, region string) []byte {
 	if !mayHoldEncryptedContent(event) {
 		return event
 	}
-	var out []byte
-	for line := range bytes.SplitAfterSeq(event, []byte("\n")) {
-		content := bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
-		data, ok := cutSSEDataPrefix(content)
+	// A data line of event: [start, end) with its terminator, the value in
+	// [value, contentEnd).
+	type dataLine struct{ start, value, contentEnd, end int }
+	var lines []dataLine
+	for pos := 0; pos < len(event); {
+		n, term, ok := sseLine(event[pos:], true)
 		if !ok {
-			out = append(out, line...)
-			continue
+			// The last line of a stream that ended without a line ending.
+			n, term = len(event)-pos, 0
 		}
-		marked, changed := markAzureReasoningStreamEvent(data, region)
-		if !changed {
-			out = append(out, line...)
-			continue
+		content := event[pos : pos+n-term]
+		if value, isData := cutSSEDataPrefix(content); isData {
+			lines = append(lines, dataLine{pos, pos + len(content) - len(value), pos + n - term, pos + n})
 		}
-		out = append(out, sseDataPrefixSpace...)
-		out = append(out, marked...)
-		out = append(out, line[len(content):]...)
+		pos += n
 	}
-	return out
+	if len(lines) == 0 {
+		return event
+	}
+	payload := event[lines[0].value:lines[0].contentEnd]
+	if len(lines) > 1 {
+		payload = nil
+		for i, l := range lines {
+			if i > 0 {
+				payload = append(payload, '\n')
+			}
+			payload = append(payload, event[l.value:l.contentEnd]...)
+		}
+	}
+	marked, changed := markAzureReasoningStreamEvent(payload, region)
+	if !changed {
+		return event
+	}
+	// Marking changes the inside of one JSON string, so the document still has
+	// one part per data line. Were it not so, the line feeds, which in JSON can
+	// only stand between tokens, become spaces and the document goes on the
+	// first data line.
+	parts := bytes.Split(marked, []byte("\n"))
+	if len(parts) != len(lines) {
+		parts = make([][]byte, len(lines))
+		parts[0] = bytes.ReplaceAll(marked, []byte("\n"), []byte(" "))
+	}
+	out := make([]byte, 0, len(event)+len(marked)-len(payload)+len(lines))
+	prev := 0
+	for i, l := range lines {
+		out = append(out, event[prev:l.start]...)
+		out = append(out, sseDataPrefixSpace...)
+		out = append(out, parts[i]...)
+		out = append(out, event[l.contentEnd:l.end]...)
+		prev = l.end
+	}
+	return append(out, event[prev:]...)
 }
 
 // markAzureReasoningStreamEvent marks the reasoning items in the JSON payload of
@@ -302,17 +341,40 @@ func markAzureReasoningStreamEvent(data []byte, region string) ([]byte, bool) {
 	}
 }
 
-// sseEventEnd returns the index just past the first complete server-sent event
-// in buffer, including its blank-line terminator, or -1 when there is none yet.
-func sseEventEnd(buffer []byte) int {
-	lf := bytes.Index(buffer, []byte("\n\n"))
-	crlf := bytes.Index(buffer, []byte("\r\n\r\n"))
+// sseLine returns the length of the first line of b with its line ending, and
+// the length of that ending: a line feed, a carriage return, or the two
+// together, any of which may end a line of one stream. ok is false when b does
+// not hold a whole line: it has no line ending, or it ends in a carriage return
+// that the next bytes may complete to a pair, unless final says none will come.
+func sseLine(b []byte, final bool) (n, ending int, ok bool) {
+	i := bytes.IndexAny(b, "\r\n")
 	switch {
-	case crlf >= 0 && (lf < 0 || crlf < lf):
-		return crlf + len("\r\n\r\n")
-	case lf >= 0:
-		return lf + len("\n\n")
+	case i < 0:
+		return 0, 0, false
+	case b[i] == '\n':
+		return i + 1, 1, true
+	case i+1 < len(b) && b[i+1] == '\n':
+		return i + 2, 2, true
+	case i+1 < len(b) || final:
+		return i + 1, 1, true
 	default:
-		return -1
+		return 0, 0, false
+	}
+}
+
+// sseEventEnd returns the index just past the first complete server-sent event
+// in buffer, including the blank line that ends it, or -1 when there is none
+// yet. final says that no more bytes will follow buffer.
+func sseEventEnd(buffer []byte, final bool) int {
+	pos := 0
+	for {
+		n, ending, ok := sseLine(buffer[pos:], final)
+		if !ok {
+			return -1
+		}
+		pos += n
+		if n == ending {
+			return pos
+		}
 	}
 }

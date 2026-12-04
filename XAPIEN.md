@@ -55,7 +55,10 @@ routes that match on the header, and nowhere else: marked content is only
 safe where every gateway that can serve the conversation filters it.
 
 Dropping a reasoning item loses that turn's hidden reasoning as context and
-nothing else. An Azure upstream's region is learned from its responses, so the
+nothing else. The function call of that turn stays in the request: OpenAI and
+Azure OpenAI both accept a `function_call`, replayed with or without its item
+`id`, without the reasoning item that came with it (measured with gpt-6-luna
+and `store: false`). An Azure upstream's region is learned from its responses, so the
 first request to each Azure upstream after the processor starts goes without
 reasoning. The code and the reasons are in
 `internal/translator/responses_reasoning_origin.go`.
@@ -81,8 +84,12 @@ invalid_encrypted_content`, not retried. So a route whose backends mark may
 exist only while every proxy pod of the Gateway runs this build:
 
 - roll this image out to every proxy pod before the route is deployed;
-- before moving to an image without this change, remove the route and let the
-  conversations that are running finish: they hold marked content until then.
+- before moving to an image without this change, remove the marking route and
+  let the conversations that are running finish: they hold marked content
+  until then. They need somewhere to finish, so the model must still have a
+  route that does not mark (for example its OpenAI-only route), served by this
+  build, which drops the marked items on the way through. If the marking route
+  is the model's only route, add the other one before removing it.
 
 Doing those in the right order by hand is not enough. Where the route is
 deployed, make the route depend on the image of the proxy pods and the pods'

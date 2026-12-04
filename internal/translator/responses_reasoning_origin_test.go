@@ -48,11 +48,13 @@ func reasoningItem(id, encrypted string) string {
 }
 
 const (
-	userItem     = `{"type":"message","role":"user","content":"What is 17*23?"}`
-	callItem     = `{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\"a\":17}"}`
-	callOutput   = `{"type":"function_call_output","call_id":"call_1","output":"391"}`
-	plainReason  = `{"type":"reasoning","id":"rs_plain","summary":[{"type":"summary_text","text":"thought"}]}`
-	storedReason = `{"type":"item_reference","id":"rs_stored"}`
+	userItem   = `{"type":"message","role":"user","content":"What is 17*23?"}`
+	callItem   = `{"type":"function_call","call_id":"call_1","name":"calc","arguments":"{\"a\":17}"}`
+	callOutput = `{"type":"function_call_output","call_id":"call_1","output":"391"}`
+	// providerCallItem is a function call as a provider returns it, replayed as it is.
+	providerCallItem = `{"id":"fc_0a1b","type":"function_call","status":"completed","call_id":"call_1","name":"calc","arguments":"{\"a\":17}"}`
+	plainReason      = `{"type":"reasoning","id":"rs_plain","summary":[{"type":"summary_text","text":"thought"}]}`
+	storedReason     = `{"type":"item_reference","id":"rs_stored"}`
 )
 
 // requestBody has a tool whose schema uses the names "input" and
@@ -207,6 +209,14 @@ func TestRewriteResponsesReasoningInput(t *testing.T) {
 		{
 			name: "no input",
 			body: []byte(`{"model":"m","note":"encrypted_content"}`),
+		},
+		{
+			// Measured with gpt-6-luna and store false: OpenAI and Azure OpenAI both
+			// accept a function_call, with its item id, without the reasoning item
+			// that came with it.
+			name: "a function call stays, id and all, when its reasoning is dropped",
+			body: requestBody(userItem, reasoningItem("rs_a", eastBlob), providerCallItem, callOutput),
+			want: requestBody(userItem, providerCallItem, callOutput),
 		},
 		{
 			name:  "azure upstream that does not mark passes reasoning it did not mark",
@@ -559,7 +569,7 @@ func azureStream(eol string) string {
 
 func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
 	req := &openai.ResponseRequest{Model: "gpt-6-luna", Stream: true}
-	for _, eol := range []string{"\n", "\r\n"} {
+	for _, eol := range []string{"\n", "\r\n", "\r"} {
 		stream := azureStream(eol)
 		// The canonical "data: " form is what the gateway writes for a line it changed.
 		want := strings.ReplaceAll(strings.ReplaceAll(stream, `data:{"type":"response.output_item.done"`, `data: {"type":"response.output_item.done"`),
@@ -590,7 +600,11 @@ func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
 				}
 			}
 			require.Equal(t, want, string(got), "eol=%q size=%d", eol, size)
-			require.Equal(t, uint32(10), inputTokens, "size=%d", size)
+			// The token count is read by the translator this one wraps, which is
+			// upstream's and does not read lines that end in a carriage return alone.
+			if eol != "\r" {
+				require.Equal(t, uint32(10), inputTokens, "size=%d", size)
+			}
 		}
 	}
 
@@ -632,6 +646,84 @@ func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
 				require.Equal(t, event, string(body))
 			}
 		}
+	})
+
+	// One stream may end its lines in different ways: a blank line can be "\n"
+	// after a line that ended "\r\n", and the other way round.
+	t.Run("line endings mixed within one stream", func(t *testing.T) {
+		for _, sep := range []string{"\n\r\n", "\r\n\n", "\r\r\n", "\n\r"} {
+			stream := strings.ReplaceAll(azureStream("\n"), "\n\n", sep) + "event: last\ndata: {}\n\n"
+			want := strings.ReplaceAll(strings.ReplaceAll(stream, `data:{"type":"response.output_item.done"`, `data: {"type":"response.output_item.done"`),
+				`"encrypted_content":"`+azureBlob, `"encrypted_content":"`+eastBlob)
+			require.Equal(t, 2, strings.Count(want, eastBlob))
+			for size := 1; size <= len(stream); size++ {
+				azure := azureTranslator(t, "")
+				_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+				require.NoError(t, err)
+				var got []byte
+				for start := 0; start < len(stream); start += size {
+					end := min(start+size, len(stream))
+					_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader(stream[start:end]), end == len(stream), nil)
+					require.NoError(t, err)
+					got = append(got, body...)
+					// The reasoning never leaves without its mark, whatever has been released so far.
+					require.NotContains(t, string(got), `"encrypted_content":"`+azureBlob, "sep=%q size=%d", sep, size)
+				}
+				require.Equal(t, want, string(got), "sep=%q size=%d", sep, size)
+			}
+		}
+	})
+
+	// The payload of an event is its data lines joined by a line feed, so one
+	// JSON document may be spread over several of them.
+	t.Run("an event whose JSON is spread over several data lines", func(t *testing.T) {
+		for _, eol := range []string{"\n", "\r\n"} {
+			event := "event: response.output_item.done" + eol +
+				`data: {"type":"response.output_item.done",` + eol +
+				`: a comment between the data lines` + eol +
+				`data:"item":{"type":"reasoning","id":"rs_1",` + eol +
+				`data: "encrypted_content":"` + azureBlob + `"}}` + eol + eol
+			want := "event: response.output_item.done" + eol +
+				`data: {"type":"response.output_item.done",` + eol +
+				`: a comment between the data lines` + eol +
+				`data: "item":{"type":"reasoning","id":"rs_1",` + eol +
+				`data: "encrypted_content":"` + eastBlob + `"}}` + eol + eol
+			for size := 1; size <= len(event); size++ {
+				azure := azureTranslator(t, "")
+				_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+				require.NoError(t, err)
+				var got []byte
+				for start := 0; start < len(event); start += size {
+					end := min(start+size, len(event))
+					_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader(event[start:end]), end == len(event), nil)
+					require.NoError(t, err)
+					got = append(got, body...)
+				}
+				require.Equal(t, want, string(got), "eol=%q size=%d", eol, size)
+			}
+		}
+	})
+
+	t.Run("a last event without its blank line is still marked", func(t *testing.T) {
+		azure := azureTranslator(t, "")
+		_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		last := `data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"` + azureBlob + `"}}`
+		for _, tail := range []string{"", "\n", "\r"} {
+			_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader("data: {}\n\n"+last+tail), true, nil)
+			require.NoError(t, err)
+			require.Equal(t, "data: {}\n\n"+strings.Replace(last, azureBlob, eastBlob, 1)+tail, string(body), "tail=%q", tail)
+		}
+	})
+
+	t.Run("a last event cut short inside its reasoning is passed on as it is", func(t *testing.T) {
+		azure := azureTranslator(t, "")
+		_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		cut := "data: {}\n\n" + `data: {"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"gAAAA`
+		_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader(cut), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, cut, string(body))
 	})
 
 	t.Run("a truncated stream is passed on, not swallowed", func(t *testing.T) {

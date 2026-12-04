@@ -153,7 +153,7 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byt
 	out := []byte{}
 	consumed := 0
 	for {
-		end := sseEventEnd(o.unmarked[consumed:])
+		end := sseEventEnd(o.unmarked[consumed:], endOfStream)
 		if end < 0 {
 			break
 		}
@@ -161,9 +161,14 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byt
 		consumed += end
 	}
 	if endOfStream {
-		// Whatever is left is not a complete event; pass it on unchanged.
-		out = append(out, o.unmarked[consumed:]...)
+		// What is left has no blank line after it. It is marked like any event
+		// all the same, since a client may read it: a reasoning item that can
+		// be read in it gets its mark, and the rest is passed on as it is.
+		rest := o.unmarked[consumed:]
 		o.unmarked = nil
+		if len(rest) > 0 {
+			out = append(out, markAzureReasoningSSEEvent(rest, region)...)
+		}
 		return out
 	}
 	o.unmarked = append(o.unmarked[:0], o.unmarked[consumed:]...)
