@@ -43,6 +43,25 @@ reasoning. The code and the reasons are in
 Clients that hold marked content must keep going through a gateway with this
 change: no provider accepts `aigw-azure:...` content as it is.
 
+### Rolling this build out, and back
+
+The header says what one proxy pod does, not which pod serves a conversation's
+next turn. While pods of this build and pods of another build serve the same
+Gateway, which is what an image rollout or rollback is, a conversation can be
+given Azure reasoning by a pod of this build and send it next to a pod of the
+other, which forwards it to OpenAI as it is: `400 invalid_encrypted_content`,
+not retried. So a route that matches on the header may exist only while every
+proxy pod of the Gateway runs this build:
+
+- roll this image out to every proxy pod before the route is deployed;
+- before moving to an image without this change, remove the route and let the
+  conversations that are running finish.
+
+Doing those in the right order by hand is not enough. Where the route is
+deployed, make the route depend on the image of the proxy pods and the pods'
+image on the route (for example admission policies on both, and a check of
+the pods before the route is applied).
+
 ## Releasing
 
 Tag a commit on the `xapien/v<minor>` branch as `xapien/v<upstream>-<n>`:
