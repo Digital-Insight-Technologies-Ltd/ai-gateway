@@ -100,11 +100,29 @@ the pods before the route is applied).
 
 Tag a commit on the `xapien/v<minor>` branch as `xapien/v<upstream>-<n>`:
 
-    git tag xapien/v1.3.0-1 && git push origin xapien/v1.3.0-1
+    git tag xapien/v1.3.0-2 && git push origin xapien/v1.3.0-2
 
 The `Xapien extproc` workflow tests it and pushes
-`ghcr.io/digital-insight-technologies-ltd/envoy-ai-gateway-extproc:v1.3.0-xapien.1`
+`ghcr.io/digital-insight-technologies-ltd/envoy-ai-gateway-extproc:v1.3.0-xapien.2`
 for amd64 and arm64. Point `extProc.image` of the `ai-gateway-helm` chart at it.
+
+The image reports its version as the upstream release (`v1.3.0`), not as the
+Xapien tag. It has to: the controller stays upstream's image, it writes its own
+version into the filter config, and the external processor refuses a config
+with any other version (`config version mismatch`), which crash-loops it in
+every proxy pod. The workflow sets the version, and fails before pushing if the
+binary reports anything else or if the tag's upstream release is not an
+ancestor of the commit.
+
+`v1.3.0-xapien.1` was built before that and reports `xapien/v1.3.0-1`. It does
+not start under the controller. Do not use it.
+
+Before pointing an environment at a new image, run it under the upstream
+controller of the same release: on a test cluster, Envoy Gateway and the
+`ai-gateway-helm` chart with `extProc.image` set to the new image, then
+`examples/basic/basic.yaml`; the proxy pod must become Ready and answer a
+request. `aigw run` does not show this, because there one binary is both the
+controller and the external processor.
 
 ## Moving to a new upstream release
 

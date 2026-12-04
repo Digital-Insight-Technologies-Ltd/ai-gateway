@@ -45,7 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
         with:
-          # The binary's version string comes from `git describe --tags`.
+          # Full history: the build checks that the upstream release is an ancestor.
           fetch-depth: 0
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
         with:
@@ -57,14 +57,55 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Work out the image tag and the version to report
+        id: names
+        run: |
+          ref="${GITHUB_REF_NAME#xapien/}"             # v1.3.0-2
+          upstream="${ref%-*}"                          # v1.3.0
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          # The tag has to name the upstream release this commit is built on.
+          git fetch --no-tags https://github.com/envoyproxy/ai-gateway "refs/tags/${upstream}"
+          if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "::error::upstream ${upstream} is not an ancestor of ${GITHUB_SHA}"
+            exit 1
+          fi
+          {
+            echo "upstream=${upstream}"
+            echo "prefix=ghcr.io/${owner}/envoy-ai-gateway"
+            echo "tag=${upstream}-xapien.${ref##*-}"
+            # `<tag>-<commits since>-g<sha>`, which internal/version reports as `<tag>`.
+            echo "version=${upstream}-0-g$(git rev-parse --short HEAD)"
+          } >> "${GITHUB_OUTPUT}"
+      # The controller is upstream's image. It writes its own version into the filter
+      # config, and the external processor refuses a config with any other version
+      # ("config version mismatch"), which crash-loops it in every proxy pod. So the
+      # build reports the upstream release it is, not `git describe` (which gives the
+      # xapien/ tag).
+      - name: Check the build reports the upstream version
+        env:
+          UPSTREAM: ${{ steps.names.outputs.upstream }}
+          VERSION: ${{ steps.names.outputs.version }}
+        run: |
+          arch="$(go env GOARCH)"
+          make build.extproc GOOS_LIST=linux GOARCH_LIST="${arch}" VERSION_STRING="${VERSION}"
+          # With no config to read it logs its version and exits.
+          timeout 60 "./out/extproc-linux-${arch}" -adminPort 0 \
+            -extProcAddr "unix://${RUNNER_TEMP}/extproc.sock" \
+            -configBundlePath "${RUNNER_TEMP}/no-config" > "${RUNNER_TEMP}/extproc.log" 2>&1 || true
+          reported="$(sed -n 's/.*msg="starting external processor" version=\([^ ]*\).*/\1/p' "${RUNNER_TEMP}/extproc.log")"
+          if [ "${reported}" != "${UPSTREAM}" ]; then
+            cat "${RUNNER_TEMP}/extproc.log"
+            echo "::error::the build reports version '${reported}', the controller writes '${UPSTREAM}'"
+            exit 1
+          fi
       - name: Build and push
         env:
           REPOSITORY: ${{ github.repository }}
+          PREFIX: ${{ steps.names.outputs.prefix }}
+          TAG: ${{ steps.names.outputs.tag }}
+          VERSION: ${{ steps.names.outputs.version }}
         run: |
-          ref="${GITHUB_REF_NAME#xapien/}"             # v1.3.0-1
-          tag="${ref%-*}-xapien.${ref##*-}"             # v1.3.0-xapien.1
-          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          make docker-build.extproc ENABLE_MULTI_PLATFORMS=true \
-            OCI_REPOSITORY_PREFIX="ghcr.io/${owner}/envoy-ai-gateway" TAG="${tag}" \
+          make docker-build.extproc ENABLE_MULTI_PLATFORMS=true VERSION_STRING="${VERSION}" \
+            OCI_REPOSITORY_PREFIX="${PREFIX}" TAG="${TAG}" \
             DOCKER_BUILD_ARGS="--push --label org.opencontainers.image.source=https://github.com/${REPOSITORY} --label org.opencontainers.image.revision=${GITHUB_SHA}"
-          echo "Pushed ghcr.io/${owner}/envoy-ai-gateway-extproc:${tag}" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Pushed ${PREFIX}-extproc:${TAG}" >> "${GITHUB_STEP_SUMMARY}"
