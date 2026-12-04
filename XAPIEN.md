@@ -29,6 +29,10 @@ This build:
   `/v1/responses/input_tokens` before the route is chosen. A route that sends
   Responses traffic to more than one provider or region must match on it, so
   that upstream's build, which does none of the above, never takes that route.
+  The gateway must also remove that header from incoming requests before
+  routing (Envoy Gateway `ClientTrafficPolicy`, `headers.earlyRequestHeaders`),
+  or a caller could send it to a build that does not set it. This build sets
+  it after that removal.
 
 Dropping a reasoning item loses that turn's hidden reasoning as context and
 nothing else. An Azure upstream's region is learned from its responses, so the
