@@ -110,13 +110,16 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) ResponseHeaders(respHeaders m
 	return o.openAIToOpenAITranslatorV1Responses.ResponseHeaders(respHeaders)
 }
 
-// ResponseBody implements [OpenAIResponsesTranslator.ResponseBody]. It marks the
-// encrypted reasoning Azure OpenAI returns so that later requests carrying it
-// can be matched to the provider that is able to decrypt it: see
-// azureReasoningOriginPrefix.
+// ResponseBody implements [OpenAIResponsesTranslator.ResponseBody]. For an
+// upstream that marks, it marks the encrypted reasoning Azure OpenAI returns so
+// that later requests carrying it can be matched to the provider that is able
+// to decrypt it: see azureReasoningOriginPrefix.
 func (o *openAIToAzureOpenAITranslatorV1Responses) ResponseBody(respHeaders map[string]string, body io.Reader, endOfStream bool, span tracingapi.ResponsesSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
 ) {
+	if !o.marks {
+		return o.openAIToOpenAITranslatorV1Responses.ResponseBody(respHeaders, body, endOfStream, span)
+	}
 	raw, err := io.ReadAll(body)
 	if err != nil {
 		return nil, nil, tokenUsage, "", fmt.Errorf("failed to read body: %w", err)
@@ -145,7 +148,9 @@ func (o *openAIToAzureOpenAITranslatorV1Responses) ResponseBody(respHeaders map[
 // next call. The result is never nil, so that it replaces the upstream chunk.
 func (o *openAIToAzureOpenAITranslatorV1Responses) markStreamedChunk(chunk []byte, endOfStream bool, region string) []byte {
 	o.unmarked = append(o.unmarked, chunk...)
-	out := make([]byte, 0, len(o.unmarked))
+	// Empty, not sized to the buffer: an event that arrives in many chunks would
+	// otherwise allocate its whole length on every one of them for no output.
+	out := []byte{}
 	consumed := 0
 	for {
 		end := sseEventEnd(o.unmarked[consumed:])

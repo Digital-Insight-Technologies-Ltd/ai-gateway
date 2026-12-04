@@ -19,12 +19,15 @@ moves, and a 400 is not retried on a fallback.
 
 This build:
 
-- marks the encrypted reasoning Azure OpenAI returns, as
+- marks the encrypted reasoning an Azure OpenAI backend returns, as
   `aigw-azure:<region>:<blob>`, with the region taken from the `x-ms-region`
-  header of that response;
+  header of that response. Only a backend that is configured to mark does
+  this (below); by default none is;
 - on each request, per attempt, keeps only the reasoning items the upstream of
   that attempt can decrypt and drops the rest. An Azure upstream keeps items
-  marked with its own region. Any other upstream keeps unmarked items;
+  marked with its own region and drops those marked with another. Any other
+  upstream drops marked items. Unmarked items are dropped by an Azure backend
+  that marks, since they are not its own, and pass unchanged everywhere else;
 - sets the request header `x-ai-eg-reasoning-origin: 1` on `/v1/responses` and
   `/v1/responses/input_tokens` before the route is chosen. A route that sends
   Responses traffic to more than one provider or region must match on it, so
@@ -33,6 +36,23 @@ This build:
   routing (Envoy Gateway `ClientTrafficPolicy`, `headers.earlyRequestHeaders`),
   or a caller could send it to a build that does not set it. This build sets
   it after that removal.
+
+A backend marks when the header mutation of its `AIGatewayRoute` backend
+reference (or of its `AIServiceBackend`) sets `x-ai-eg-reasoning-origin` to
+`mark`:
+
+    backendRefs:
+      - name: azure-eastus
+        headerMutation:
+          set:
+            - name: x-ai-eg-reasoning-origin
+              value: mark
+
+That is read by this build only. Headers named `x-ai-eg-*` in a header
+mutation are never sent to the provider, by this build or by upstream's, so
+upstream's build ignores the setting. Set it on the backend references of
+routes that match on the header, and nowhere else: marked content is only
+safe where every gateway that can serve the conversation filters it.
 
 Dropping a reasoning item loses that turn's hidden reasoning as context and
 nothing else. An Azure upstream's region is learned from its responses, so the
@@ -45,17 +65,24 @@ change: no provider accepts `aigw-azure:...` content as it is.
 
 ### Rolling this build out, and back
 
-The header says what one proxy pod does, not which pod serves a conversation's
-next turn. While pods of this build and pods of another build serve the same
-Gateway, which is what an image rollout or rollback is, a conversation can be
-given Azure reasoning by a pod of this build and send it next to a pod of the
-other, which forwards it to OpenAI as it is: `400 invalid_encrypted_content`,
-not retried. So a route that matches on the header may exist only while every
-proxy pod of the Gateway runs this build:
+The image on its own changes nothing. Until a backend is configured to mark,
+no marked content exists, and without marked content this build sends and
+returns what upstream's does. So the image can replace upstream's, or be
+replaced by it, pod by pod, whatever routes exist, Azure Responses routes
+included. (Run against OpenAI and two Azure regions with no backend marking,
+this build gave the same result as v1.3.0 on each of 16 requests.)
+
+What needs care is the route that marks. The header says what one proxy pod
+does, not which pod serves a conversation's next turn. If pods of this build
+and pods of another serve the same Gateway while such a route exists, a
+conversation can be given marked reasoning by a pod of this build and send it
+next to a pod of the other, which forwards it as it is, mark included: `400
+invalid_encrypted_content`, not retried. So a route whose backends mark may
+exist only while every proxy pod of the Gateway runs this build:
 
 - roll this image out to every proxy pod before the route is deployed;
 - before moving to an image without this change, remove the route and let the
-  conversations that are running finish.
+  conversations that are running finish: they hold marked content until then.
 
 Doing those in the right order by hand is not enough. Where the route is
 deployed, make the route depend on the image of the proxy pods and the pods'

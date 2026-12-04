@@ -32,6 +32,17 @@ var (
 	westHeaders = map[string]string{":status": "200", azureRegionHeader: "West US"}
 )
 
+// escapedReasoningItem is reasoningItem with the type and encrypted_content
+// field names spelled with JSON escapes, which a JSON parser reads as the same
+// names.
+func escapedReasoningItem(id, encrypted string) string {
+	return `{"ty\u0070e":"reasoning","id":"` + id + `","summary":[],"encrypted\u005fcontent":"` + encrypted + `"}`
+}
+
+// escapedMark is azureReasoningOriginPrefix with its hyphen written as a JSON
+// escape.
+const escapedMark = `aigw\u002dazure:`
+
 func reasoningItem(id, encrypted string) string {
 	return `{"type":"reasoning","id":"` + id + `","summary":[],"encrypted_content":"` + encrypted + `"}`
 }
@@ -49,6 +60,12 @@ const (
 func requestBody(items ...string) []byte {
 	return []byte(`{"model":"gpt-6-luna","store":false,"include":["reasoning.encrypted_content"],"input":[` +
 		strings.Join(items, ",") + `],"tools":[{"type":"function","name":"calc","parameters":{"type":"object","properties":{"input":{"type":"string"},"encrypted_content":{"type":"string"}}}}]}`)
+}
+
+// bareBody is a request with nothing in it but the items, so that the name
+// encrypted_content appears in it only where an item spells it.
+func bareBody(items ...string) []byte {
+	return []byte(`{"model":"gpt-6-luna","input":[` + strings.Join(items, ",") + `]}`)
 }
 
 func TestAzureRegionFromHeaders(t *testing.T) {
@@ -90,44 +107,45 @@ func TestRewriteResponsesReasoningInput(t *testing.T) {
 		name   string
 		body   []byte
 		azure  bool
+		marks  bool // the Azure upstream marks.
 		region string
 		want   []byte // nil means unchanged.
 	}{
 		{
 			name:  "azure upstream unmarks reasoning from its own region",
 			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 			want: requestBody(userItem, reasoningItem("rs_a", azureBlob), callItem, callOutput),
 		},
 		{
 			name:  "azure upstream drops another region's reasoning",
 			body:  requestBody(userItem, reasoningItem("rs_a", westBlob), callItem, callOutput),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 			want: requestBody(userItem, callItem, callOutput),
 		},
 		{
 			name:  "azure upstream drops reasoning it did not produce",
 			body:  requestBody(userItem, reasoningItem("rs_o", openAIBlob), callItem, callOutput),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 			want: requestBody(userItem, callItem, callOutput),
 		},
 		{
 			name:  "azure upstream of unknown region drops everything encrypted",
 			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), reasoningItem("rs_o", openAIBlob), reasoningItem("rs_n", nowhereBlob), callItem),
-			azure: true,
-			want:  requestBody(userItem, callItem),
+			azure: true, marks: true,
+			want: requestBody(userItem, callItem),
 		},
 		{
 			name:  "reasoning marked without a region never matches",
 			body:  requestBody(userItem, reasoningItem("rs_n", nowhereBlob), callItem),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 			want: requestBody(userItem, callItem),
 		},
 		{
 			name: "azure upstream with a conversation that moved between providers and regions",
 			body: requestBody(userItem, reasoningItem("rs_a", eastBlob), callItem, callOutput,
 				reasoningItem("rs_o", openAIBlob), callItem, callOutput, reasoningItem("rs_w", westBlob), reasoningItem("rs_a2", eastBlob)),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 			want: requestBody(userItem, reasoningItem("rs_a", azureBlob), callItem, callOutput,
 				callItem, callOutput, reasoningItem("rs_a2", azureBlob)),
 		},
@@ -160,12 +178,12 @@ func TestRewriteResponsesReasoningInput(t *testing.T) {
 		{
 			name:  "reasoning without encrypted content is never touched (azure)",
 			body:  requestBody(userItem, plainReason, storedReason, callItem),
-			azure: true, region: "eastus",
+			azure: true, marks: true, region: "eastus",
 		},
 		{
 			name:  "reasoning without encrypted content is never touched (azure, unknown region)",
 			body:  requestBody(userItem, plainReason, storedReason, callItem),
-			azure: true,
+			azure: true, marks: true,
 		},
 		{
 			name: "reasoning without encrypted content is never touched (other)",
@@ -174,26 +192,75 @@ func TestRewriteResponsesReasoningInput(t *testing.T) {
 		{
 			name:  "empty encrypted content is not treated as foreign",
 			body:  requestBody(userItem, reasoningItem("rs_e", "")),
-			azure: true,
+			azure: true, marks: true,
 		},
 		{
 			name:  "an encrypted_content field on another item type is ignored",
 			body:  requestBody(`{"type":"message","role":"user","content":"x","encrypted_content":"` + eastBlob + `"}`),
-			azure: true,
+			azure: true, marks: true,
 		},
 		{
 			name:  "string input",
 			body:  []byte(`{"model":"m","input":"say \"encrypted_content\""}`),
-			azure: true,
+			azure: true, marks: true,
 		},
 		{
 			name: "no input",
 			body: []byte(`{"model":"m","note":"encrypted_content"}`),
 		},
+		{
+			name:  "azure upstream that does not mark passes reasoning it did not mark",
+			body:  requestBody(userItem, reasoningItem("rs_x", openAIBlob), callItem, callOutput),
+			azure: true, region: "eastus",
+		},
+		{
+			name:  "azure upstream that does not mark passes unmarked reasoning before its region is known",
+			body:  requestBody(userItem, reasoningItem("rs_x", openAIBlob), callItem, callOutput),
+			azure: true,
+		},
+		{
+			name:  "azure upstream that does not mark still unmarks its own region and drops the others",
+			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), reasoningItem("rs_x", openAIBlob), reasoningItem("rs_w", westBlob), reasoningItem("rs_n", nowhereBlob), callItem),
+			azure: true, region: "eastus",
+			want: requestBody(userItem, reasoningItem("rs_a", azureBlob), reasoningItem("rs_x", openAIBlob), callItem),
+		},
+		{
+			name:  "azure upstream that does not mark, of unknown region, drops every marked item",
+			body:  requestBody(userItem, reasoningItem("rs_a", eastBlob), reasoningItem("rs_x", openAIBlob), callItem),
+			azure: true,
+			want:  requestBody(userItem, reasoningItem("rs_x", openAIBlob), callItem),
+		},
+		{
+			name: "a field name written with escapes is still found (other upstream)",
+			body: bareBody(userItem, escapedReasoningItem("rs_a", eastBlob), callItem),
+			want: bareBody(userItem, callItem),
+		},
+		{
+			name:  "a field name written with escapes is still found (azure upstream, own region)",
+			body:  bareBody(userItem, escapedReasoningItem("rs_a", eastBlob), callItem),
+			azure: true, marks: true, region: "eastus",
+			want: bareBody(userItem, escapedReasoningItem("rs_a", azureBlob), callItem),
+		},
+		{
+			name:  "a field name written with escapes is still found (azure upstream, not its own)",
+			body:  bareBody(userItem, escapedReasoningItem("rs_x", openAIBlob), callItem),
+			azure: true, marks: true, region: "eastus",
+			want: bareBody(userItem, callItem),
+		},
+		{
+			name:  "a mark written with escapes is still a mark",
+			body:  requestBody(userItem, reasoningItem("rs_a", escapedMark+"eastus:"+azureBlob), callItem),
+			azure: true, marks: true, region: "westus",
+			want: requestBody(userItem, callItem),
+		},
+		{
+			name: "escapes elsewhere in the body change nothing",
+			body: []byte(`{"model":"m","input":[{"type":"message","role":"user","content":"caf\u00e9 \u003cb\u003e"}]}`),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := bytes.Clone(tc.body)
-			got, changed := rewriteResponsesReasoningInput(tc.body, tc.azure, tc.region)
+			got, changed := rewriteResponsesReasoningInput(tc.body, tc.azure, tc.region, tc.marks)
 			require.Equal(t, original, tc.body, "the original body must not be modified")
 			if tc.want == nil {
 				require.False(t, changed)
@@ -221,6 +288,17 @@ func encryptedContents(doc []byte, path string) []string {
 
 // azureTranslator returns a Responses translator for the named Azure upstream.
 func azureTranslator(t *testing.T, name string) *openAIToAzureOpenAITranslatorV1Responses {
+	t.Helper()
+	tr := NewResponsesOpenAIToAzureOpenAITranslator("2025-04-01-preview", "").(*openAIToAzureOpenAITranslatorV1Responses)
+	tr.SetUpstreamName(name)
+	tr.SetMarksReasoningOrigin(true)
+	return tr
+}
+
+// plainAzureTranslator returns a Responses translator for the named Azure
+// upstream that does not mark, which is what every Azure upstream is unless it
+// is configured otherwise.
+func plainAzureTranslator(t *testing.T, name string) *openAIToAzureOpenAITranslatorV1Responses {
 	t.Helper()
 	tr := NewResponsesOpenAIToAzureOpenAITranslator("2025-04-01-preview", "").(*openAIToAzureOpenAITranslatorV1Responses)
 	tr.SetUpstreamName(name)
@@ -262,6 +340,7 @@ func TestResponsesReasoning_RequestBodyPerUpstream(t *testing.T) {
 	t.Run("azure keeps its own region only", func(t *testing.T) {
 		tr := NewResponsesOpenAIToAzureOpenAITranslator("2025-04-01-preview", "gpt-6-luna-dz").(*openAIToAzureOpenAITranslatorV1Responses)
 		tr.SetUpstreamName(east)
+		tr.SetMarksReasoningOrigin(true)
 		headers, got, err := tr.RequestBody(body, req, false)
 		require.NoError(t, err)
 		require.Equal(t, "/openai/responses?api-version=2025-04-01-preview", headers[0].Value())
@@ -304,6 +383,18 @@ func TestResponsesReasoning_RequestBodyPerUpstream(t *testing.T) {
 		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
 	})
 
+	t.Run("an azure upstream that does not mark keeps unmarked reasoning", func(t *testing.T) {
+		_, got, err := plainAzureTranslator(t, east).RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{azureBlob, openAIBlob}, encryptedContents(got, "input"))
+
+		unmarked := requestBody(userItem, reasoningItem("rs_x", openAIBlob), callItem)
+		headers, got, err := plainAzureTranslator(t, east).RequestBody(unmarked, req, false)
+		require.NoError(t, err)
+		require.Nil(t, got, "a body without marks is not rewritten")
+		require.Len(t, headers, 1, "only the path is set")
+	})
+
 	t.Run("nothing to rewrite leaves the body alone", func(t *testing.T) {
 		plain := requestBody(userItem, reasoningItem("rs_o", openAIBlob))
 		_, got, err := NewResponsesOpenAIToOpenAITranslator("v1", "").RequestBody(plain, req, false)
@@ -314,9 +405,15 @@ func TestResponsesReasoning_RequestBodyPerUpstream(t *testing.T) {
 	t.Run("input_tokens", func(t *testing.T) {
 		tr := NewResponsesInputTokensOpenAIToAzureOpenAITranslator("v", "").(*openAIToAzureOpenAITranslatorV1ResponsesInputTokens)
 		tr.SetUpstreamName(east)
+		tr.SetMarksReasoningOrigin(true)
 		_, got, err := tr.RequestBody(body, req, false)
 		require.NoError(t, err)
 		require.Equal(t, []string{azureBlob}, encryptedContents(got, "input"))
+		plain := NewResponsesInputTokensOpenAIToAzureOpenAITranslator("v", "").(*openAIToAzureOpenAITranslatorV1ResponsesInputTokens)
+		plain.SetUpstreamName(east)
+		_, got, err = plain.RequestBody(body, req, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{azureBlob, openAIBlob}, encryptedContents(got, "input"), "an upstream that does not mark keeps unmarked reasoning")
 		_, got, err = NewResponsesInputTokensOpenAIToOpenAITranslator("v1", "dep").RequestBody(body, req, false)
 		require.NoError(t, err)
 		require.Equal(t, []string{openAIBlob}, encryptedContents(got, "input"))
@@ -403,6 +500,29 @@ func TestResponsesReasoning_AzureResponseIsMarked(t *testing.T) {
 		}
 	})
 
+	t.Run("an upstream that does not mark returns what azure sent", func(t *testing.T) {
+		plain := plainAzureTranslator(t, name)
+		_, _, err := plain.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		headers, body, usage, model, err := plain.ResponseBody(eastHeaders, strings.NewReader(azureResponse), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, body, "the body is not replaced")
+		require.Empty(t, headers)
+		require.Equal(t, "gpt-6-luna", model)
+		in, ok := usage.InputTokens()
+		require.True(t, ok)
+		require.Equal(t, uint32(10), in)
+	})
+
+	t.Run("a field name written with escapes is still marked", func(t *testing.T) {
+		tr := azureTranslator(t, name)
+		_, _, err := tr.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		_, body, _, _, err := tr.ResponseBody(eastHeaders, strings.NewReader(`{"model":"m","output":[`+escapedReasoningItem("rs_1", azureBlob)+`]}`), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{eastBlob}, encryptedContents(body, "output"))
+	})
+
 	t.Run("a response without encrypted reasoning is passed through", func(t *testing.T) {
 		tr := azureTranslator(t, name)
 		_, _, err := tr.RequestBody(requestBody(userItem), req, false)
@@ -473,6 +593,46 @@ func TestResponsesReasoning_AzureStreamIsMarked(t *testing.T) {
 			require.Equal(t, uint32(10), inputTokens, "size=%d", size)
 		}
 	}
+
+	t.Run("an upstream that does not mark passes the stream through", func(t *testing.T) {
+		stream := azureStream("\n")
+		plain := plainAzureTranslator(t, "")
+		_, _, err := plain.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		var inputTokens uint32
+		for start := 0; start < len(stream); start += 7 {
+			end := min(start+7, len(stream))
+			headers, body, usage, _, err := plain.ResponseBody(eastHeaders, strings.NewReader(stream[start:end]), end == len(stream), nil)
+			require.NoError(t, err)
+			require.Nil(t, body, "no chunk is replaced")
+			require.Empty(t, headers)
+			if in, ok := usage.InputTokens(); ok {
+				inputTokens = in
+			}
+		}
+		require.Equal(t, uint32(10), inputTokens)
+	})
+
+	// An event far larger than a chunk must not cost its whole length in
+	// output buffer on every chunk that completes nothing.
+	t.Run("an event split over many chunks allocates no output until it is complete", func(t *testing.T) {
+		azure := azureTranslator(t, "")
+		_, _, err := azure.RequestBody(requestBody(userItem), req, false)
+		require.NoError(t, err)
+		event := `data: {"type":"response.output_text.delta","delta":"` + strings.Repeat("x", 64<<10) + `"}` + "\n\n"
+		for start := 0; start < len(event); start += 1 << 10 {
+			end := min(start+1<<10, len(event))
+			_, body, _, _, err := azure.ResponseBody(eastHeaders, strings.NewReader(event[start:end]), false, nil)
+			require.NoError(t, err)
+			require.NotNil(t, body)
+			if end < len(event) {
+				require.Empty(t, body)
+				require.Zero(t, cap(body), "start=%d", start)
+			} else {
+				require.Equal(t, event, string(body))
+			}
+		}
+	})
 
 	t.Run("a truncated stream is passed on, not swallowed", func(t *testing.T) {
 		azure := azureTranslator(t, "")

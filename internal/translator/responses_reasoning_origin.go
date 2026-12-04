@@ -24,8 +24,10 @@ import (
 // providers or regions (a weighted route, or a fallback on 429/5xx) fails with
 // 400 invalid_encrypted_content, which is not retried.
 //
-// The blobs cannot be told apart, so the gateway marks the ones Azure OpenAI
-// returns. On the way back to the client their encrypted_content becomes
+// The blobs cannot be told apart, so the gateway marks the ones an Azure OpenAI
+// upstream returns, for the upstreams that are configured to (see
+// SetMarksReasoningOrigin). On the way back to the client their
+// encrypted_content becomes
 //
 //	aigw-azure:<region>:<blob>
 //
@@ -33,10 +35,18 @@ import (
 // in, each translator keeps only the reasoning items its upstream can decrypt:
 //
 //   - Azure OpenAI upstream: an item marked with this upstream's region has the
-//     mark removed and is sent on. Everything else encrypted is dropped: another
-//     region's items, unmarked items (they came from elsewhere), and every item
-//     while this upstream's region is not known yet.
+//     mark removed and is sent on. A marked item of another region, or of any
+//     region while this upstream's is not known yet, is dropped. An unmarked
+//     item is dropped by an upstream that marks (it came from elsewhere) and
+//     passes unchanged to one that does not.
 //   - any other upstream: a marked item is dropped; unmarked items pass unchanged.
+//
+// An upstream that does not mark therefore behaves as it would without any of
+// this, until marked content exists: only a client that has been through a
+// marking upstream holds any. That matters when gateways with and without this
+// code serve together, as they do while one replaces the other: a mark handed
+// out by one is passed on as it is by the other, and no provider accepts it.
+// Marking is for routes that only a gateway with this code can take.
 //
 // An upstream's region is learned from the x-ms-region header of its responses
 // and kept for the life of the process, so the first request to an Azure
@@ -66,15 +76,29 @@ const (
 	responsesEncryptedContentQT = `"encrypted_content"`
 )
 
+// mayHoldEncryptedContent reports whether doc can have an encrypted_content
+// field, without parsing it. JSON allows a field name to be written with
+// \u escapes ("encrypted\u005fcontent"), so a document that has any is parsed.
+func mayHoldEncryptedContent(doc []byte) bool {
+	return bytes.Contains(doc, []byte(responsesEncryptedContentQT)) || bytes.Contains(doc, []byte(`\u`))
+}
+
 // azureUpstreamRegions maps an Azure OpenAI upstream's name to the region its
 // responses last reported.
 var azureUpstreamRegions sync.Map
 
 // azureReasoningUpstream is the part of a translator that knows which Azure
-// OpenAI upstream it talks to. The zero value is an upstream of unknown region.
+// OpenAI upstream it talks to. The zero value is an upstream of unknown region
+// that does not mark.
 type azureReasoningUpstream struct {
-	name string
+	name  string
+	marks bool
 }
+
+// SetMarksReasoningOrigin says whether this upstream marks the encrypted
+// reasoning it returns and, in turn, refuses unmarked reasoning as not its own.
+// It has no effect on an upstream that is not Azure OpenAI.
+func (a *azureReasoningUpstream) SetMarksReasoningOrigin(marks bool) { a.marks = marks }
 
 // SetUpstreamName names the upstream, so that the region its responses report
 // can be remembered for later requests to it. Without a name nothing is
@@ -129,11 +153,12 @@ func cutAzureReasoningMark(encrypted string) (region, blob string, marked bool) 
 
 // rewriteResponsesReasoningInput returns body with its input reasoning items
 // rewritten for the upstream, and whether anything changed. azureRegion is the
-// region of an Azure OpenAI upstream, "" when it is not known yet; it is unused
-// for any other upstream. body is never modified, and it is returned as is when
-// there is nothing to rewrite or it cannot be rewritten.
-func rewriteResponsesReasoningInput(body []byte, azureUpstream bool, azureRegion string) ([]byte, bool) {
-	if !bytes.Contains(body, []byte(responsesEncryptedContentQT)) {
+// region of an Azure OpenAI upstream, "" when it is not known yet, and
+// azureMarks whether that upstream marks; both are unused for any other
+// upstream. body is never modified, and it is returned as is when there is
+// nothing to rewrite or it cannot be rewritten.
+func rewriteResponsesReasoningInput(body []byte, azureUpstream bool, azureRegion string, azureMarks bool) ([]byte, bool) {
+	if !mayHoldEncryptedContent(body) {
 		return body, false
 	}
 	input := gjson.GetBytes(body, responsesInputField)
@@ -154,8 +179,9 @@ func rewriteResponsesReasoningInput(body []byte, azureUpstream bool, azureRegion
 		if enc, ok := encryptedReasoning(item); ok {
 			region, blob, marked := cutAzureReasoningMark(enc)
 			switch {
-			case !azureUpstream && !marked:
-				// Not Azure's, and not going to Azure.
+			case !marked && (!azureUpstream || !azureMarks):
+				// Not marked, and not going to an upstream that would have
+				// marked it had it been its own.
 			case azureUpstream && marked && region != "" && region == azureRegion:
 				unmarked, err := sjson.Set(raw, responsesEncryptedContent, blob)
 				if err != nil {
@@ -219,7 +245,7 @@ func markAzureReasoningItem(doc []byte, path, region string) ([]byte, bool) {
 
 // markAzureReasoningItems marks every reasoning item of the array at path.
 func markAzureReasoningItems(doc []byte, path, region string) ([]byte, bool) {
-	if !bytes.Contains(doc, []byte(responsesEncryptedContentQT)) {
+	if !mayHoldEncryptedContent(doc) {
 		return doc, false
 	}
 	items := gjson.GetBytes(doc, path)
@@ -241,7 +267,7 @@ func markAzureReasoningItems(doc []byte, path, region string) ([]byte, bool) {
 // carries. event is a complete event including its terminating blank line.
 // Line endings and every other byte are preserved.
 func markAzureReasoningSSEEvent(event []byte, region string) []byte {
-	if !bytes.Contains(event, []byte(responsesEncryptedContentQT)) {
+	if !mayHoldEncryptedContent(event) {
 		return event
 	}
 	var out []byte

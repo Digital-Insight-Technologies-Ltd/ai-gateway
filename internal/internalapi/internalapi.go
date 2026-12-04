@@ -409,9 +409,15 @@ const ModelNameHeaderKeyDefault = aigv1b1.AIModelHeaderKey
 // them on the way in (see the translator package). A route that sends such
 // requests to more than one provider or Azure region can require the header,
 // so that a gateway build without the marking never takes that route.
+//
+// A backend whose header mutation sets the header to ReasoningOriginMarkValue
+// is one that marks: it is how a route's backend reference, or an
+// AIServiceBackend, is configured to mark without a field of its own in the
+// API. Only backends of a route that requires the header should be.
 const (
 	ReasoningOriginHeaderKey   = "x-ai-eg-reasoning-origin"
 	ReasoningOriginHeaderValue = "1"
+	ReasoningOriginMarkValue   = "mark"
 )
 
 // ModelNameHeaderKey is the configurable header key whose value is set by the gateway

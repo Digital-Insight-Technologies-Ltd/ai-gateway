@@ -43,7 +43,7 @@ func (t *responsesInputTokensToOpenAITranslator) RequestBody(original []byte, _ 
 	// Keep only the encrypted reasoning this upstream can decrypt: see
 	// azureReasoningOriginPrefix.
 	source := original
-	if rewritten, changed := rewriteResponsesReasoningInput(original, t.azureUpstream, t.region()); changed {
+	if rewritten, changed := rewriteResponsesReasoningInput(original, t.azureUpstream, t.region(), t.marks); changed {
 		source, newBody = rewritten, rewritten
 	}
 	if t.modelNameOverride != "" {

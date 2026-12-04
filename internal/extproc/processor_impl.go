@@ -793,6 +793,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	if named, ok := any(u.translator).(interface{ SetUpstreamName(string) }); ok {
 		named.SetUpstreamName(u.aiServiceBackendName)
 	}
+	if marker, ok := any(u.translator).(interface{ SetMarksReasoningOrigin(bool) }); ok {
+		marker.SetMarksReasoningOrigin(marksReasoningOrigin(backend.Backend.HeaderMutation))
+	}
 	if setter, ok := u.translator.(translator.ContentTypeSetter); ok {
 		setter.SetContentType(rp.requestHeaders["content-type"])
 	}
@@ -1097,4 +1100,22 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 			},
 		},
 	}, nil
+}
+
+// marksReasoningOrigin reports whether a backend is configured to mark the
+// encrypted reasoning it returns: its header mutation sets
+// [internalapi.ReasoningOriginHeaderKey] to [internalapi.ReasoningOriginMarkValue].
+// The name is compared as it is: the filter config holds header names in lower
+// case, and only in that spelling is the header one the mutator keeps to the
+// gateway instead of sending it upstream.
+func marksReasoningOrigin(mutation *filterapi.HTTPHeaderMutation) bool {
+	if mutation == nil {
+		return false
+	}
+	for _, h := range mutation.Set {
+		if h.Name == internalapi.ReasoningOriginHeaderKey && h.Value == internalapi.ReasoningOriginMarkValue {
+			return true
+		}
+	}
+	return false
 }

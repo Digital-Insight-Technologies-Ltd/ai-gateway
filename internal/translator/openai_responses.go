@@ -73,7 +73,7 @@ func (o *openAIToOpenAITranslatorV1Responses) RequestBody(original []byte, req *
 	// every attempt against the original body, so a retry on a fallback backend
 	// of another provider is rewritten for that provider.
 	source := original
-	if rewritten, changed := rewriteResponsesReasoningInput(original, o.azureUpstream, o.region()); changed {
+	if rewritten, changed := rewriteResponsesReasoningInput(original, o.azureUpstream, o.region(), o.marks); changed {
 		source, newBody = rewritten, rewritten
 	}
 	if o.modelNameOverride != "" {
